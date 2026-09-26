@@ -121,7 +121,12 @@ XSL;
             return new Response($xml, 200, ['Content-Type' => 'application/xml; charset=utf-8']);
         });
 
-        $typeSitemap = function (string $type, int $page) use ($entries, $maxUrls, $xmlHeader, $safeBaseUrl): ?Response {
+        $typeSitemap = function (string $type, int $page) use ($app, $entries, $maxUrls, $xmlHeader, $safeBaseUrl): ?Response {
+            // 404s are never cached, so reject out-of-range pages before walking every item.
+            if ($page > 1 && ($page - 1) * $maxUrls >= $app->repository()->count($type, 'published')) {
+                return null;
+            }
+
             $chunk = array_slice($entries($type), ($page - 1) * $maxUrls, $maxUrls);
             if ($chunk === [] && $page > 1) {
                 return null;
