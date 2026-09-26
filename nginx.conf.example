@@ -11,6 +11,19 @@
 # Docs: https://ava.addy.zone/docs/hosting
 # ══════════════════════════════════════════════════════════════════════════════
 
+# ──────────────────────────────────────────────────────────────────────────────
+# RATE LIMITING: uncached requests
+# ──────────────────────────────────────────────────────────────────────────────
+# Ava's page cache only covers URLs with no query string or just ?paged=N.
+# Anything else (search, filters, sorting) runs in PHP every time, and a search
+# reads every post, so limit those per client IP. Other requests are unlimited.
+map $args $ava_uncached_client {
+    ""                  "";
+    "~^paged=[0-9]+$"   "";
+    default             $binary_remote_addr;
+}
+limit_req_zone $ava_uncached_client zone=ava_uncached:10m rate=30r/m;
+
 server {
     listen 80;
     listen [::]:80;
@@ -108,6 +121,9 @@ server {
             fastcgi_pass unix:/var/run/php/php8.3-fpm.sock;
             fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
             include fastcgi_params;
+
+            limit_req zone=ava_uncached burst=20 nodelay;
+            limit_req_status 429;
             
             # Timeouts
             fastcgi_connect_timeout 60s;
