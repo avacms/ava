@@ -377,6 +377,50 @@ final class RouterTest extends TestCase
         ));
     }
 
+    public function testContentRoutesRejectMethodsOtherThanGetAndHead(): void
+    {
+        foreach (['POST', 'DELETE', 'OPTIONS'] as $method) {
+            $match = $this->router->match($this->createRequest('/', $method));
+
+            $this->assertNotNull($match);
+            $this->assertTrue($match->hasResponse());
+            $this->assertEquals(405, $match->getResponse()->status());
+            $this->assertEquals('GET, HEAD', $match->getResponse()->header('Allow'));
+        }
+
+        $head = $this->router->match($this->createRequest('/', 'HEAD'));
+        $this->assertNotNull($head);
+        $this->assertFalse($head->hasResponse());
+    }
+
+    public function testPluginRoutesStillReceiveOtherMethods(): void
+    {
+        $this->router->addRoute('/method-test', fn(Request $request) => new Response($request->method(), 200));
+
+        $match = $this->router->match($this->createRequest('/method-test', 'POST'));
+
+        $this->assertNotNull($match);
+        $this->assertEquals('plugin', $match->getType());
+    }
+
+    public function testContentMethodsAreConfigurable(): void
+    {
+        $ref = new \ReflectionProperty($this->app, 'config');
+        $ref->setAccessible(true);
+        $original = $ref->getValue($this->app);
+        $config = $original;
+        $config['routing']['content_methods'] = ['GET', 'HEAD', 'post'];
+        $ref->setValue($this->app, $config);
+
+        try {
+            $match = $this->router->match($this->createRequest('/', 'POST'));
+            $this->assertNotNull($match);
+            $this->assertFalse($match->hasResponse());
+        } finally {
+            $ref->setValue($this->app, $original);
+        }
+    }
+
     // =========================================================================
     // Open Redirect Protection
     // =========================================================================

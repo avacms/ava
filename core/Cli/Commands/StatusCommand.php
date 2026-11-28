@@ -131,7 +131,11 @@ final class StatusCommand
         if ($stats['enabled']) {
             $ttl = $stats['ttl'] ?? null;
             $this->output->keyValue('TTL', $ttl ? "{$ttl}s" : 'Forever');
-            $this->output->keyValue('Cached', $this->output->color((string) $stats['count'], Output::PRIMARY, Output::BOLD) . ' webpages');
+            $limit = $stats['max_entries'] === null ? '' : ' of ' . $stats['max_entries'] . ' allowed';
+            $this->output->keyValue('Cached', $this->output->color((string) $stats['count'], Output::PRIMARY, Output::BOLD) . ' webpages' . $limit);
+            if ($stats['full']) {
+                $this->output->warning('Cache is full: new pages are not being cached. Run ./ava cache:clear or raise webpage_cache.max_entries.');
+            }
             if ($stats['count'] > 0) {
                 $this->output->keyValue('Size', $this->output->formatBytes($stats['size']));
             }

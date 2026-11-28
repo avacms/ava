@@ -29,9 +29,10 @@ final class Request
     ) {
         $this->method = strtoupper($method);
         $this->uri = $uri;
-        // parse_url() reads "//about" as a host with no path; a request
-        // target is always a path, so take everything before the query.
-        $this->path = str_starts_with($uri, '//')
+        // A target starting with "/" is always a path, so take everything
+        // before the query: parse_url() reads "//about" as a host and the
+        // ":1" in "/a:1" as a port.
+        $this->path = str_starts_with($uri, '/')
             ? explode('#', explode('?', $uri, 2)[0], 2)[0]
             : (parse_url($uri, PHP_URL_PATH) ?: '/');
         $this->query = $query;

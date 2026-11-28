@@ -41,7 +41,11 @@ final class CacheCommand
 
         $this->output->keyValue('TTL', $stats['ttl'] ? $stats['ttl'] . ' seconds' : 'Forever (until cleared)');
         $this->output->writeln('');
-        $this->output->keyValue('Cached', $this->output->color((string) $stats['count'], Output::PRIMARY, Output::BOLD) . ' webpages');
+        $limit = $stats['max_entries'] === null ? '' : ' of ' . $stats['max_entries'] . ' allowed';
+        $this->output->keyValue('Cached', $this->output->color((string) $stats['count'], Output::PRIMARY, Output::BOLD) . ' webpages' . $limit);
+        if ($stats['full']) {
+            $this->output->warning('Cache is full: new pages are not being cached. Run ./ava cache:clear or raise webpage_cache.max_entries.');
+        }
         $this->output->keyValue('Size', $this->output->formatBytes($stats['size']));
 
         if ($stats['oldest']) {

@@ -107,6 +107,11 @@ return [
     | URLs are cached bare or with ?paged=N; any other query string is served
     | fresh.
     |
+    | max_entries caps how many pages are stored. At the limit, pages already
+    | cached keep being served and new ones render uncached until the cache
+    | is cleared (./ava status says when it is full). Raise it only if the
+    | site really has more pages than that.
+    |
     | If a page varies per visitor — a theme reading a cookie, geolocation,
     | anything request-dependent — say so in one of two ways:
     |   • send 'Vary' or your own 'Cache-Control' on that response, or
@@ -123,6 +128,7 @@ return [
             '/preview/*',
         ],
         'hosts'   => [],                    // Extra hostnames allowed to cache, e.g. 'www.example.com'
+        'max_entries' => 50000,             // Stop storing new pages at this many (null = no limit)
     ],
 
     /*
@@ -133,6 +139,7 @@ return [
 
     'routing' => [
         'trailing_slash' => false,          // true = /about/, false = /about
+        'content_methods' => ['GET', 'HEAD'], // Others get 405; add 'POST' if a snippet handles forms
     ],
 
     /*
@@ -175,10 +182,12 @@ return [
             'allow_php_snippets' => true,
         ],
 
-        // Secret for previewing drafts (null = disabled). Use a long random
-        // string. Share drafts with `./ava preview /blog/my-draft`, which
-        // prints a link for that one URL that expires. The older
-        // ?preview=1&token=<secret> form still works but exposes the secret.
+        // Secret for previewing drafts (null = disabled). Use a random string
+        // of at least 24 characters; anything shorter leaves previews off
+        // (./ava lint reports it). Share drafts with `./ava preview
+        // /blog/my-draft`, which prints a link for that one URL that expires.
+        // The older ?preview=1&token=<secret> form still works but exposes
+        // the secret.
         'preview_token' => null,
 
         // Security headers for public responses. Scripts may only load from

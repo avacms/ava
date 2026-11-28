@@ -13,6 +13,7 @@ use Ava\Http\Request;
 use Ava\Http\Response;
 use Ava\Plugins\Hooks;
 use Ava\Rendering\Engine as RenderingEngine;
+use Ava\Routing\PreviewLinks;
 use Ava\Routing\Router;
 use Ava\Shortcodes\Engine as ShortcodeEngine;
 use League\CommonMark\Environment\Environment;
@@ -43,6 +44,8 @@ final class Application
 
     /** @var list<callable> */
     private array $deferred = [];
+
+    private ?Content\Query $paginatedQuery = null;
 
     private ?array $contentTypes = null;
     private ?array $taxonomies = null;
@@ -99,6 +102,11 @@ final class Application
             $hit = $cache->get($request);
             if ($hit !== null) {
                 return $this->applyPublicSecurityHeaders($hit, $request);
+            }
+
+            $redirect = $cache->unpaginatedRedirect($request);
+            if ($redirect !== null) {
+                return $this->applyPublicSecurityHeaders($redirect, $request);
             }
         }
 
@@ -185,7 +193,23 @@ final class Application
             }
         }
 
+        $this->paginatedQuery = null;
         $response = $this->renderRoute($match, $request);
+
+        // A page paginates only if its route does or its template said so
+        // ($ava->paginated()). Otherwise ?paged changes nothing and would be
+        // an endless supply of uncacheable copies of the same page.
+        $paginated = $match->getQuery() !== null;
+        if (!$paginated && $this->paginatedQuery !== null) {
+            $query = $this->paginatedQuery;
+            if ($query->currentPage() > 1 && $query->currentPage() > $query->totalPages()) {
+                return $this->render404($request);
+            }
+            $paginated = true;
+        }
+        if (!$paginated && $request->query('paged') !== null) {
+            return Response::redirect(WebpageCache::unpagedUrl($request), 302);
+        }
 
         // Content can opt out of (or explicitly into) caching. Every YAML
         // spelling of false (false, 0, "no", "off") counts, not the boolean
@@ -196,10 +220,21 @@ final class Application
             $cacheOverride = filter_var($override, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
         }
 
-        return $this->cacheResponse($request, $response, $cacheOverride, $match->getQuery() !== null);
+        return $this->cacheResponse($request, $response, $cacheOverride, $paginated);
     }
 
-    private function cacheResponse(Request $request, Response $response, ?bool $override, bool $paginated = false): Response
+    /**
+     * Called by $ava->paginated(): the page being rendered paginates $query.
+     */
+    public function declarePaginated(Content\Query $query): void
+    {
+        $this->paginatedQuery = $query;
+    }
+
+    /**
+     * @param bool|null $paginated Null when unknown (plugin output).
+     */
+    private function cacheResponse(Request $request, Response $response, ?bool $override, ?bool $paginated = null): Response
     {
         if (!$this->webpageCache()->isEnabled() || $response->status() !== 200) {
             return $response;
@@ -578,7 +613,7 @@ final class Application
         // Preview URLs carry a secret and may expose unpublished content. Never
         // allow browsers, proxies, or CDNs to retain them, and avoid leaking the
         // query-string token through a referrer.
-        if ($request->queryString('preview')) {
+        if (PreviewLinks::requested($request)) {
             $response = $response->withHeaders([
                 'Cache-Control' => 'private, no-store, max-age=0',
                 'Pragma' => 'no-cache',

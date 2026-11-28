@@ -23,10 +23,11 @@ use Ava\Plugins\Hooks;
  * 4. Trailing slash redirect (canonical URL enforcement)
  * 5. Redirects (from redirect_from frontmatter)
  * 6. System routes (addRoute), exact then parameterised
- * 7. Exact routes (from the content index)
- * 8. Preview (unpublished content, with a valid preview link)
- * 9. Taxonomy routes (index and term pages)
- * 10. 404
+ * 7. 405 unless the method is in routing.content_methods (GET, HEAD)
+ * 8. Exact routes (from the content index)
+ * 9. Preview (unpublished content, with a valid preview link)
+ * 10. Taxonomy routes (index and term pages)
+ * 11. 404
  *
  * Paths are matched decoded ("/café"), so non-ASCII URLs work.
  */
@@ -146,6 +147,16 @@ final class Router
             }
         }
 
+        // Content is read-only: other methods would render a full page that
+        // can never be cached. Hooks and plugin routes above still get them.
+        $methods = $this->contentMethods();
+        if (!in_array($request->method(), $methods, true)) {
+            return new RouteMatch(
+                type: 'response',
+                response: Response::text('Method Not Allowed', 405)->withHeader('Allow', implode(', ', $methods))
+            );
+        }
+
         // Exact routes from the content index
         $route = $repository->exactRoute($path);
         if ($route !== null) {
@@ -174,6 +185,19 @@ final class Router
         }
 
         return null;
+    }
+
+    /**
+     * Methods that content pages answer (routing.content_methods).
+     *
+     * @return list<string>
+     */
+    private function contentMethods(): array
+    {
+        $methods = $this->app->config('routing.content_methods', ['GET', 'HEAD']);
+        $methods = array_values(array_filter(is_array($methods) ? $methods : [], 'is_string'));
+
+        return $methods === [] ? ['GET', 'HEAD'] : array_map('strtoupper', $methods);
     }
 
     /**
@@ -244,13 +268,13 @@ final class Router
             return null;
         }
 
-        $hasTrailingSlash = str_ends_with($path, '/');
+        // One canonical form, so "/about//" is not a page of its own.
+        $trimmed = rtrim($path, '/');
+        $target = $trimmed === '' ? '/' : ($trailingSlash ? $trimmed . '/' : $trimmed);
 
-        if ($trailingSlash === $hasTrailingSlash) {
+        if ($target === $path) {
             return null;
         }
-
-        $target = $trailingSlash ? $path . '/' : (rtrim($path, '/') ?: '/');
 
         // Keep the query string: dropping it turned /blog/?paged=2 into /blog.
         return new RouteMatch(

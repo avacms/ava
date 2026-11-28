@@ -398,6 +398,20 @@ final class TemplateHelpers
     }
 
     /**
+     * Declare that this page paginates $query with ?paged.
+     *
+     * Archives and taxonomy pages are paginated by their route. Any other
+     * page that reads ?paged itself must say so here; without it, ?paged is
+     * redirected away, because it would render the same page uncached.
+     */
+    public function paginated(Query $query): Query
+    {
+        $this->app->declarePaginated($query);
+
+        return $query;
+    }
+
+    /**
      * Build a page URL.
      */
     private function pageUrl(string $baseUrl, int $page): string

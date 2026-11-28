@@ -351,6 +351,92 @@ final class WebpageCacheTest extends TestCase
         $this->assertEquals(2, $cache->stats()['count']);
     }
 
+    public function testStrayPagedOnAnUnpaginatedPageRedirectsFromTheCache(): void
+    {
+        $cache = $this->createCache();
+        $page2 = new Request('GET', '/about?paged=2', ['paged' => '2']);
+
+        $this->assertNull($cache->unpaginatedRedirect($page2), 'nothing known about /about yet');
+
+        $cache->put(new Request('GET', '/about'), Response::html('about'), paginated: false);
+        $redirect = $cache->unpaginatedRedirect($page2);
+        $this->assertEquals(302, $redirect?->status());
+        $this->assertEquals('/about', $redirect?->header('Location'));
+
+        $this->assertNull($cache->unpaginatedRedirect(new Request('GET', '/about')));
+        $this->assertNull($cache->unpaginatedRedirect(new Request('POST', '/about?paged=2', ['paged' => '2'])));
+    }
+
+    public function testPaginatedAndPluginEntriesNeverRedirectPagedRequests(): void
+    {
+        $cache = $this->createCache();
+
+        $cache->put(new Request('GET', '/blog'), Response::html('page one'), paginated: true);
+        $cache->put(new Request('GET', '/feed.xml'), new Response('<rss/>', 200, ['Content-Type' => 'application/rss+xml']), paginated: null);
+
+        $this->assertNull($cache->unpaginatedRedirect(new Request('GET', '/blog?paged=2', ['paged' => '2'])));
+        $this->assertNull($cache->unpaginatedRedirect(new Request('GET', '/feed.xml?paged=2', ['paged' => '2'])));
+    }
+
+    public function testUnpagedUrlKeepsOtherParametersAndStaysLocal(): void
+    {
+        $this->assertEquals('/about', WebpageCache::unpagedUrl(new Request('GET', '/about?paged=2', ['paged' => '2'])));
+        $this->assertEquals(
+            '/about?q=a%20b',
+            WebpageCache::unpagedUrl(new Request('GET', '/about?q=a+b&paged=2', ['q' => 'a b', 'paged' => '2']))
+        );
+        $this->assertEquals('/evil.com', WebpageCache::unpagedUrl(new Request('GET', '//evil.com?paged=2', ['paged' => '2'])));
+    }
+
+    public function testAFullCacheKeepsItsEntriesAndStoresNothingNew(): void
+    {
+        $cache = new WebpageCache($this->createApplication(overrides: ['webpage_cache' => ['max_entries' => 3]]));
+
+        foreach (['/a', '/b', '/c'] as $path) {
+            $this->assertTrue($cache->put(new Request('GET', $path), Response::html($path)));
+        }
+        $this->assertFalse($cache->isFull(), 'not counted yet');
+        $this->assertTrue($cache->checkLimit());
+        $this->assertTrue($cache->isFull());
+        $this->assertTrue($cache->stats()['full']);
+        $this->assertEquals(3, $cache->stats()['max_entries']);
+
+        // Nothing new is stored, however many URLs are tried.
+        foreach (['/d', '/e:1', '/e:2'] as $path) {
+            $this->assertFalse($cache->put(new Request('GET', $path), Response::html($path)), $path);
+        }
+        $this->assertEquals(3, $cache->stats()['count']);
+
+        // What is there keeps working, and can be refreshed in place.
+        $this->assertEquals('/a', $cache->get(new Request('GET', '/a'))?->content());
+        $this->assertTrue($cache->put(new Request('GET', '/a'), Response::html('/a again')));
+        $this->assertEquals('/a again', $cache->get(new Request('GET', '/a'))?->content());
+
+        // Clearing makes room again.
+        $cache->clear();
+        $this->assertFalse($cache->isFull());
+        $this->assertTrue($cache->put(new Request('GET', '/d'), Response::html('/d')));
+    }
+
+    public function testCacheLimitFollowsTheDirectoryAndCanBeDisabled(): void
+    {
+        $cache = new WebpageCache($this->createApplication(overrides: ['webpage_cache' => ['max_entries' => 2]]));
+        $cache->put(new Request('GET', '/a'), Response::html('a'));
+        $cache->put(new Request('GET', '/b'), Response::html('b'));
+        $this->assertTrue($cache->checkLimit());
+
+        // Removing entries by pattern recounts.
+        $this->assertEquals(1, $cache->clearPattern('/a'));
+        $this->assertFalse($cache->isFull());
+
+        $unlimited = new WebpageCache($this->createApplication(overrides: ['webpage_cache' => ['max_entries' => null]]));
+        $this->assertNull($unlimited->maxEntries());
+        $this->assertFalse($unlimited->checkLimit());
+
+        $default = $this->createCache();
+        $this->assertEquals(50_000, $default->maxEntries());
+    }
+
     public function testUnboundedQueryStringsStayOutOfTheCache(): void
     {
         $cache = $this->createCache();
@@ -507,9 +593,9 @@ final class WebpageCacheTest extends TestCase
         return new WebpageCache($this->createApplication());
     }
 
-    private function createApplication(string $indexMode = 'auto'): Application
+    private function createApplication(string $indexMode = 'auto', array $overrides = []): Application
     {
-        return new Application([
+        return new Application(array_replace_recursive([
             'paths' => [
                 'storage' => $this->storageRelative,
                 'content' => $this->storageRelative . '/content',
@@ -527,7 +613,7 @@ final class WebpageCacheTest extends TestCase
             ],
             'generator_comment' => false,
             'security' => ['headers' => ['content_security_policy' => "default-src 'self'"]],
-        ]);
+        ], $overrides));
     }
 
     private function removeDirectory(string $directory): void

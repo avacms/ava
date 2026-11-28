@@ -249,11 +249,14 @@ final class Indexer
         $builder->synonyms();
         $builder->stopWords();
 
-        $errors = Hooks::apply('lint.errors', array_merge($scan['errors'], $builder->errors()), $this->app);
+        $configErrors = array_filter([$this->app->router()->previewLinks()->problem()]);
+        $errors = Hooks::apply('lint.errors', array_merge($scan['errors'], $builder->errors(), $configErrors), $this->app);
 
         return [
             'errors' => array_values(is_array($errors) ? $errors : []),
-            'warnings' => $scan['warnings'],
+            'warnings' => array_merge($scan['warnings'], $this->app->webpageCache()->isFull()
+                ? ['Webpage cache is full (webpage_cache.max_entries): new pages are not being cached']
+                : []),
         ];
     }
 

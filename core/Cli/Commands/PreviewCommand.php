@@ -8,6 +8,7 @@ use Ava\Application as AvaApp;
 use Ava\Cli\Output;
 use Ava\Content\Index\ItemPaths;
 use Ava\Http\UrlPath;
+use Ava\Routing\PreviewLinks;
 
 /**
  * ./ava preview <url-path|content-file> [--hours=N]
@@ -49,7 +50,7 @@ final class PreviewCommand
 
         $links = $this->app->router()->previewLinks();
         if (!$links->enabled()) {
-            $this->output->error('Previews are disabled. Set security.preview_token in app/config/ava.php to a long random string.');
+            $this->output->error($links->problem() ?? 'Previews are disabled. Set security.preview_token in app/config/ava.php to a random string of at least ' . PreviewLinks::MIN_SECRET_LENGTH . ' characters.');
             return 1;
         }
 

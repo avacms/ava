@@ -6,6 +6,7 @@ namespace Ava\Tests\Routing;
 
 use Ava\Http\Request;
 use Ava\Http\UrlPath;
+use Ava\Plugins\Hooks;
 use Ava\Routing\PreviewLinks;
 use Ava\Testing\TempSite;
 use Ava\Testing\TestCase;
@@ -96,12 +97,61 @@ final class UrlRegressionTest extends TestCase
             $this->site->page("posts/post-{$i}.md", ['title' => "Post {$i}", 'slug' => "post-{$i}", 'status' => 'published', 'date' => '2026-02-01']);
         }
 
-        foreach (['/about' => 'BYPASS', '/blog/first' => 'BYPASS', '/feed.xml' => 'BYPASS', '/blog' => 'MISS'] as $path => $expected) {
+        foreach (['/feed.xml' => 'BYPASS', '/blog' => 'MISS'] as $path => $expected) {
             $response = $this->site->app()->handle(
                 new Request('GET', "{$path}?paged=2", ['paged' => '2'], ['Host' => 'example.test'])
             );
             $this->assertEquals(200, $response->status(), $path);
             $this->assertEquals($expected, $response->header('X-Page-Cache'), $path);
+        }
+    }
+
+    public function testStrayPagedOnUnpaginatedPagesRedirectsToTheBareUrl(): void
+    {
+        foreach (['/about', '/blog/first'] as $path) {
+            $response = $this->site->app()->handle(
+                new Request('GET', "{$path}?paged=2", ['paged' => '2'], ['Host' => 'example.test'])
+            );
+            $this->assertEquals(302, $response->status(), $path);
+            $this->assertEquals($path, $response->header('Location'), $path);
+        }
+
+        // Once the bare page is cached, the redirect needs no render.
+        $this->site->app()->handle(new Request('GET', '/about', [], ['Host' => 'example.test']));
+        $cache = $this->site->app()->webpageCache();
+        $this->assertEquals(302, $cache->unpaginatedRedirect(
+            new Request('GET', '/about?paged=7', ['paged' => '7'], ['Host' => 'example.test'])
+        )?->status());
+
+        // Other parameters survive; only paged is dropped.
+        $response = $this->site->app()->handle(
+            new Request('GET', '/about?paged=2&ref=x', ['paged' => '2', 'ref' => 'x'], ['Host' => 'example.test'])
+        );
+        $this->assertEquals('/about?ref=x', $response->header('Location'));
+    }
+
+    public function testATemplateThatDeclaresPaginationKeepsItsPagedUrls(): void
+    {
+        $app = $this->site->app();
+        $hooks = Hooks::snapshot();
+        Hooks::addFilter('render.context', static function (array $context) use ($app): array {
+            if (isset($context['request'])) {
+                $app->declarePaginated(
+                    $app->query()->type('post')->published()->perPage(1)->fromParams($context['request']->query())
+                );
+            }
+            return $context;
+        });
+
+        try {
+            $page2 = $app->handle(new Request('GET', '/about?paged=2', ['paged' => '2'], ['Host' => 'example.test']));
+            $this->assertEquals(200, $page2->status());
+            $this->assertEquals('MISS', $page2->header('X-Page-Cache'));
+
+            $beyond = $app->handle(new Request('GET', '/about?paged=99', ['paged' => '99'], ['Host' => 'example.test']));
+            $this->assertEquals(404, $beyond->status());
+        } finally {
+            Hooks::restore($hooks);
         }
     }
 
@@ -118,6 +168,88 @@ final class UrlRegressionTest extends TestCase
 
         $head = $this->site->app()->handle(new Request('HEAD', '/about', [], ['Host' => 'example.test']));
         $this->assertEquals('HIT', $head->header('X-Page-Cache'));
+    }
+
+    public function testPathsEndingInColonDigitsAreNotTheHomepage(): void
+    {
+        // parse_url() reads ":1" as a port and fails, which used to leave
+        // the path as "/" and serve the homepage at every such URL.
+        foreach (['/a:1' => '/a:1', '/blog/post:2' => '/blog/post:2', '/a:1/b' => '/a:1/b', '/x?y=1:2' => '/x', '/x:1?y=2#z' => '/x:1'] as $uri => $path) {
+            $this->assertEquals($path, (new Request('GET', $uri))->path(), $uri);
+        }
+        $this->assertEquals('//about', (new Request('GET', '//about'))->path());
+        $this->assertEquals('/about', (new Request('GET', 'http://example.test/about?x=1'))->path());
+
+        $this->assertEquals(404, $this->get('/a:1')->status());
+        $this->assertEquals(404, $this->get('/about:1')->status());
+    }
+
+    public function testRunsOfTrailingSlashesRedirectToOneCanonicalUrl(): void
+    {
+        $on = ['routing' => ['trailing_slash' => true]];
+        $off = ['routing' => ['trailing_slash' => false]];
+
+        foreach ([[$on, '/about///', '/about/'], [$on, '/about//', '/about/'], [$on, '/about', '/about/'], [$off, '/about///', '/about'], [$off, '/about/', '/about']] as [$config, $path, $target]) {
+            $response = $this->site->app($config)->handle(new Request('GET', $path));
+            $this->assertEquals(301, $response->status(), $path);
+            $this->assertEquals($target, $response->header('Location'), $path);
+        }
+
+        foreach ([[$on, '/about/'], [$off, '/about']] as [$config, $path]) {
+            $this->assertEquals(200, $this->site->app($config)->handle(new Request('GET', $path))->status(), $path);
+        }
+        // The temp site has no homepage; the root must simply never redirect.
+        foreach ([$on, $off] as $config) {
+            $this->assertFalse($this->site->app($config)->handle(new Request('GET', '/'))->isRedirect());
+        }
+
+        $withQuery = $this->site->app($on)->handle(new Request('GET', '/blog//?paged=2', ['paged' => '2']));
+        $this->assertEquals('/blog/?paged=2', $withQuery->header('Location'));
+    }
+
+    public function testEveryAcceptedPreviewValueGetsNoStoreHeaders(): void
+    {
+        $secret = 'a-long-random-preview-secret';
+        $app = $this->site->app(['security' => ['preview_token' => $secret]]);
+
+        // "0" is falsy in PHP but is still a preview request.
+        foreach (['1', '0', 'yes'] as $value) {
+            $response = $app->handle(new Request('GET', '/secret-plans', ['preview' => $value, 'token' => $secret]));
+            $this->assertEquals(200, $response->status(), $value);
+            $this->assertEquals('private, no-store, max-age=0', $response->header('Cache-Control'), $value);
+            $this->assertEquals('no-referrer', $response->header('Referrer-Policy'), $value);
+            $this->assertEquals('noindex, nofollow', $response->header('X-Robots-Tag'), $value);
+        }
+
+        $this->assertTrue(PreviewLinks::requested(new Request('GET', '/x', ['preview' => '0'])));
+        $this->assertFalse(PreviewLinks::requested(new Request('GET', '/x', ['preview' => ''])));
+        $this->assertFalse(PreviewLinks::requested(new Request('GET', '/x', ['preview' => ['1']])));
+        $this->assertFalse(PreviewLinks::requested(new Request('GET', '/x')));
+    }
+
+    public function testShortPreviewSecretsLeavePreviewsOffAndSaySo(): void
+    {
+        $short = new PreviewLinks('test');
+        $this->assertFalse($short->enabled());
+        $this->assertFalse($short->allows(new Request('GET', '/x', ['preview' => '1', 'token' => 'test']), '/x'));
+        $this->assertStringContains('at least 24 characters', (string) $short->problem());
+
+        $app = $this->site->app(['security' => ['preview_token' => 'test']]);
+        $this->assertEquals(404, $app->handle(new Request('GET', '/secret-plans', ['preview' => '1', 'token' => 'test']))->status());
+        $this->assertTrue(
+            array_filter($app->indexer()->lint()['errors'], static fn($e) => str_contains((string) $e, 'security.preview_token')) !== []
+        );
+
+        $exact = str_repeat('k', PreviewLinks::MIN_SECRET_LENGTH);
+        $this->assertFalse((new PreviewLinks(substr($exact, 1)))->enabled());
+        $long = new PreviewLinks($exact);
+        $this->assertTrue($long->enabled());
+        $this->assertNull($long->problem());
+        $this->assertTrue($long->allows(new Request('GET', '/x', ['preview' => '1', 'token' => $exact]), '/x'));
+
+        // Deliberately off is not a problem to report.
+        $this->assertNull((new PreviewLinks(null))->problem());
+        $this->assertNull((new PreviewLinks(''))->problem());
     }
 
     public function testPreviewsAreOffWithoutASecret(): void

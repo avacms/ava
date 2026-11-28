@@ -21,6 +21,15 @@ final class WebpageCache
      */
     private const int MAX_CACHED_PAGE = 10_000;
 
+    /** Default for webpage_cache.max_entries. */
+    private const int DEFAULT_MAX_ENTRIES = 50_000;
+
+    /** A write recounts the directory about once in this many. */
+    private const int LIMIT_CHECK_INTERVAL = 100;
+
+    /** Present while the cache is at its limit. */
+    private const string FULL_MARKER = '.full';
+
     private const array CAMPAIGN_PARAMETERS = [
         'utm_source' => true, 'utm_medium' => true, 'utm_campaign' => true, 'utm_term' => true, 'utm_content' => true,
     ];
@@ -81,6 +90,72 @@ final class WebpageCache
             return null;
         }
 
+        $found = $this->lookup($request);
+        if ($found === null) {
+            return null;
+        }
+        [$entry, $age] = $found;
+
+        try {
+            $response = new Response($entry['body'], 200, $entry['headers']);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
+
+        if (!$this->isPublicResponse($response)) {
+            return null;
+        }
+
+        $etag = $response->header('ETag') ?? $entry['etag'] ?? self::etag($entry['body']);
+        if (self::notModified($request, $etag)) {
+            return new Response('', 304, ['ETag' => $etag, 'X-Page-Cache' => 'HIT']);
+        }
+
+        return $response
+            ->withHeader('ETag', $etag)
+            ->withHeader('X-Page-Cache', 'HIT')
+            ->withHeader('X-Cache-Age', (string) $age);
+    }
+
+    /**
+     * A redirect to the URL without ?paged, when the cached copy of that URL
+     * was rendered by a page that does not paginate. Answers stray ?paged
+     * requests without booting or rendering anything.
+     */
+    public function unpaginatedRedirect(Request $request): ?Response
+    {
+        if (!$this->isCacheable($request) || $this->cacheableQuery($request) === []) {
+            return null;
+        }
+
+        $bare = new Request($request->method(), $request->path(), [], $request->headers());
+        $found = $this->lookup($bare);
+        if ($found === null || ($found[0]['paginated'] ?? null) !== false) {
+            return null;
+        }
+
+        return Response::redirect(self::unpagedUrl($request), 302);
+    }
+
+    /**
+     * The request's URL without its paged parameter.
+     */
+    public static function unpagedUrl(Request $request): string
+    {
+        $query = $request->query();
+        unset($query['paged']);
+        $path = '/' . ltrim($request->path(), '/');
+
+        return $query === [] ? $path : $path . '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+    }
+
+    /**
+     * The current entry for a request and its age in seconds.
+     *
+     * @return array{0: array, 1: int}|null
+     */
+    private function lookup(Request $request): ?array
+    {
         $file = $this->getCacheFilePath($request);
         $mtime = @filemtime($file);
         if ($mtime === false) {
@@ -104,25 +179,7 @@ final class WebpageCache
             return null;
         }
 
-        try {
-            $response = new Response($entry['body'], 200, $entry['headers']);
-        } catch (\InvalidArgumentException) {
-            return null;
-        }
-
-        if (!$this->isPublicResponse($response)) {
-            return null;
-        }
-
-        $etag = $response->header('ETag') ?? $entry['etag'] ?? self::etag($entry['body']);
-        if (self::notModified($request, $etag)) {
-            return new Response('', 304, ['ETag' => $etag, 'X-Page-Cache' => 'HIT']);
-        }
-
-        return $response
-            ->withHeader('ETag', $etag)
-            ->withHeader('X-Page-Cache', 'HIT')
-            ->withHeader('X-Cache-Age', (string) $age);
+        return [$entry, $age];
     }
 
     /**
@@ -156,13 +213,14 @@ final class WebpageCache
     }
 
     /**
-     * @param bool $paginated The route renders a different page per ?paged value.
+     * @param bool|null $paginated Whether the page differs per ?paged value;
+     *                             null when unknown (plugin output).
      */
     public function put(
         Request $request,
         Response $response,
         ?bool $contentCacheOverride = null,
-        bool $paginated = false
+        ?bool $paginated = false
     ): bool {
         if ($contentCacheOverride === false || !$this->isCacheable($request) || !$this->isPublicResponse($response)) {
             return false;
@@ -212,6 +270,7 @@ final class WebpageCache
                 'stamp' => $this->app->indexStore()->stamp(),
                 'etag' => self::etag($response->content()),
                 'path' => $request->path(),
+                'paginated' => $paginated,
                 'headers' => $response->headers(),
                 'body' => $content,
             ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
@@ -219,7 +278,82 @@ final class WebpageCache
             return false;
         }
 
-        return AtomicFile::write($this->getCacheFilePath($request), $entry);
+        $file = $this->getCacheFilePath($request);
+        if (!$this->hasRoomFor($file)) {
+            return false;
+        }
+
+        return AtomicFile::write($file, $entry);
+    }
+
+    /**
+     * The most entries the cache may hold, or null for no limit.
+     */
+    public function maxEntries(): ?int
+    {
+        // An explicit null means no limit; only a missing key gets the default.
+        $config = $this->app->config('webpage_cache', []);
+        $max = is_array($config) && array_key_exists('max_entries', $config)
+            ? $config['max_entries']
+            : self::DEFAULT_MAX_ENTRIES;
+
+        return is_int($max) && $max > 0 ? $max : null;
+    }
+
+    public function isFull(): bool
+    {
+        return is_file($this->cachePath . '/' . self::FULL_MARKER);
+    }
+
+    /**
+     * Recount the cache against webpage_cache.max_entries and record the
+     * result. A full cache keeps what it has and stores nothing new: the
+     * limit exists so that a bug or an attack that mints endless URLs costs
+     * speed, not the disk.
+     */
+    public function checkLimit(): bool
+    {
+        $marker = $this->cachePath . '/' . self::FULL_MARKER;
+        $max = $this->maxEntries();
+
+        $count = 0;
+        if ($max !== null && is_dir($this->cachePath)) {
+            foreach (new \FilesystemIterator($this->cachePath, \FilesystemIterator::SKIP_DOTS) as $file) {
+                if ($file->getExtension() === 'json' && ++$count >= $max) {
+                    break;
+                }
+            }
+        }
+
+        if ($max === null || $count < $max) {
+            @unlink($marker);
+            return false;
+        }
+
+        if (!is_file($marker) && @touch($marker)) {
+            error_log(
+                "Webpage cache reached webpage_cache.max_entries ({$max}); new pages are not being cached."
+                . ' Run ./ava cache:clear, or raise the limit if the site really has this many pages.'
+            );
+        }
+
+        return true;
+    }
+
+    /**
+     * May $file be written? Replacing an existing entry never grows the cache.
+     */
+    private function hasRoomFor(string $file): bool
+    {
+        if ($this->maxEntries() === null) {
+            return true;
+        }
+
+        if (random_int(1, self::LIMIT_CHECK_INTERVAL) === 1) {
+            $this->checkLimit();
+        }
+
+        return !$this->isFull() || is_file($file);
     }
 
     private function isPublicResponse(Response $response): bool
@@ -266,6 +400,7 @@ final class WebpageCache
                 $count++;
             }
         }
+        @unlink($this->cachePath . '/' . self::FULL_MARKER);
         return $count;
     }
 
@@ -277,6 +412,9 @@ final class WebpageCache
             if ($entry !== null && $this->matchesPattern($entry['path'], $pattern) && unlink($file)) {
                 $count++;
             }
+        }
+        if ($count > 0) {
+            $this->checkLimit();
         }
         return $count;
     }
@@ -298,6 +436,8 @@ final class WebpageCache
             'enabled' => $this->isEnabled(),
             'ttl' => $this->app->config('webpage_cache.ttl'),
             'count' => count($files),
+            'max_entries' => $this->maxEntries(),
+            'full' => $this->isFull(),
             'size' => $size,
             'oldest' => $oldest === null ? null : date('Y-m-d H:i:s', $oldest),
             'newest' => $newest === null ? null : date('Y-m-d H:i:s', $newest),

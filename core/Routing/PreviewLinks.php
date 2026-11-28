@@ -21,13 +21,41 @@ final class PreviewLinks
 {
     private const CONTEXT = "ava-preview\n";
 
+    /** Shorter secrets are guessable, and the secret also signs links. */
+    public const MIN_SECRET_LENGTH = 24;
+
     public function __construct(private mixed $secret)
     {
     }
 
     public function enabled(): bool
     {
-        return is_string($this->secret) && $this->secret !== '';
+        return is_string($this->secret) && strlen($this->secret) >= self::MIN_SECRET_LENGTH;
+    }
+
+    /**
+     * Why a configured secret is not being used, or null if there is nothing
+     * to report (previews are on, or deliberately off).
+     */
+    public function problem(): ?string
+    {
+        if ($this->secret === null || $this->secret === '' || $this->enabled()) {
+            return null;
+        }
+
+        return 'security.preview_token must be a string of at least ' . self::MIN_SECRET_LENGTH
+            . ' characters; previews are disabled until it is.';
+    }
+
+    /**
+     * Does this request ask for a preview? Says nothing about whether it is
+     * allowed one.
+     */
+    public static function requested(Request $request): bool
+    {
+        $preview = $request->queryString('preview', null, 128);
+
+        return $preview !== null && $preview !== '';
     }
 
     /**
@@ -36,7 +64,7 @@ final class PreviewLinks
     public function url(string $path, int $expiresAt): string
     {
         if (!$this->enabled()) {
-            throw new \LogicException('Set security.preview_token to enable previews.');
+            throw new \LogicException($this->problem() ?? 'Set security.preview_token to enable previews.');
         }
 
         return $path . '?preview=' . $expiresAt . '-' . $this->signature($path, $expiresAt);
@@ -47,14 +75,11 @@ final class PreviewLinks
      */
     public function allows(Request $request, string $path): bool
     {
-        if (!$this->enabled()) {
+        if (!$this->enabled() || !self::requested($request)) {
             return false;
         }
 
-        $preview = $request->queryString('preview', null, 128);
-        if ($preview === null || $preview === '') {
-            return false;
-        }
+        $preview = (string) $request->queryString('preview', null, 128);
 
         if (preg_match('/^(\d{1,12})-([0-9a-f]{64})$/D', $preview, $matches) === 1) {
             $expiresAt = (int) $matches[1];
