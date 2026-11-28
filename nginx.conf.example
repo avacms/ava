@@ -16,13 +16,39 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # Ava's page cache only covers URLs with no query string or just ?paged=N.
 # Anything else (search, filters, sorting) runs in PHP every time, and a search
-# reads every post, so limit those per client IP. Other requests are unlimited.
-map $args $ava_uncached_client {
-    ""                  "";
-    "~^paged=[0-9]+$"   "";
-    default             $binary_remote_addr;
+# reads every post, so limit those per client IP. The cache is also skipped
+# for methods other than GET/HEAD, an Authorization header, or PHP's session
+# cookie (rename PHPSESSID below if you changed session.name), so those count
+# as uncached too. Other requests are unlimited.
+map $request_uri $ava_uncached_query {
+    "~^/theme/"                             "";  # assets (?v=...) never render a page
+    "~^[^?]*$"                              "";
+    "~^[^?]*\?paged=[1-9][0-9]{0,3}$"       "";
+    default                                 1;
+}
+map $request_method $ava_uncached_method {
+    GET     "";
+    HEAD    "";
+    default 1;
+}
+map $http_cookie $ava_session_cookie {
+    default                     "";
+    "~(^|;\s*)PHPSESSID="       1;
+}
+map "$ava_uncached_query$ava_uncached_method$http_authorization$ava_session_cookie" $ava_uncached_client {
+    ""      "";
+    default $binary_remote_addr;
 }
 limit_req_zone $ava_uncached_client zone=ava_uncached:10m rate=30r/m;
+
+# ?paged=N is only cached on pages that paginate; on any other page it costs
+# a render until the bare page is cached. nginx can't tell which is which, so
+# paged URLs get a looser limit instead of none.
+map $arg_paged $ava_paged_client {
+    ""      "";
+    default $binary_remote_addr;
+}
+limit_req_zone $ava_paged_client zone=ava_paged:10m rate=5r/s;
 
 server {
     listen 80;
@@ -123,6 +149,7 @@ server {
             include fastcgi_params;
 
             limit_req zone=ava_uncached burst=20 nodelay;
+            limit_req zone=ava_paged burst=50 nodelay;
             limit_req_status 429;
             
             # Timeouts
